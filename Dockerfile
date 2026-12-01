@@ -1,4 +1,6 @@
-FROM ghcr.io/msd-live/jupyter/datascience-notebook:latest AS gcam_dev
+# BASE_TAG: 'latest' for main builds, 'dev' for dev builds (passed by the shared build workflow)
+ARG BASE_TAG=latest
+FROM ghcr.io/msd-live/jupyter/datascience-notebook:${BASE_TAG} AS gcam_dev
 RUN git clone --depth 1 --branch gcam-v7.1 https://github.com/JGCRI/gcam-core.git /home/jovyan/gcam-core
 RUN cd /home/jovyan/gcam-core && \
     git submodule update --init cvs/objects/climate/source/hector
@@ -6,7 +8,9 @@ RUN cd /home/jovyan/gcam-core && \
 # which introduces NationalAccount::getNationalAccount() — an API that does not exist in
 # gcam-core v7.1 — causing a compile error in src/query_processor_base.cpp.
 RUN git clone --depth 1 --branch gcam-v7.1 https://github.com/JGCRI/gcamwrapper.git /home/jovyan/gcamwrapper
-RUN conda install -y 'tbb-devel<=2021.11' libboost-headers
+# Boost 1.84.0 (was 1.85.0): conda-forge has no libboost-python 1.85.0 build for Python 3.13. 1.84.0 is the nearest older version
+# (1.86+ also exist for py313 but were not tried). Use the same version for headers and libboost-python.
+RUN conda install -y 'tbb-devel<=2021.11' libboost-headers=1.84.0
 RUN sed -i 's/task\* next_offloaded/tbb::task* next_offloaded/' /opt/conda/include/tbb/task.h
 RUN cd /opt/conda/include && \
     wget https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz -O - | \
@@ -40,6 +44,9 @@ ENV GCAM_INCLUDE=/home/jovyan/gcam-core/cvs/objects \
 
 
 FROM gcam_dev AS gcam_r_dev
+# devtools::install_deps() needs the remotes package, which the 6.1.1 base (R 4.5) no longer ships
+RUN Rscript -e "install.packages('remotes', repos='https://cloud.r-project.org')" && \
+    Rscript -e "stopifnot(requireNamespace('remotes', quietly=TRUE))"
 RUN cd /home/jovyan/gcamwrapper && \
     Rscript -e "devtools::install_deps()"
 RUN Rscript -e "devtools::install_cran('ggplot2')"
@@ -49,19 +56,21 @@ RUN cd /home/jovyan/gcamwrapper && \
 
 
 FROM gcam_dev AS gcam_py_dev
-RUN conda install libboost-python=1.85.0
+RUN conda install libboost-python=1.84.0
 RUN sed -i "s/, 'tbbmalloc_proxy'//" /home/jovyan/gcamwrapper/setup.py
 ENV CC='x86_64-conda-linux-gnu-g++'
 RUN cd /home/jovyan/gcamwrapper && \
     pip install .
 
-FROM ghcr.io/msd-live/jupyter/datascience-notebook:latest AS gcam_deploy
-RUN conda install -y 'tbb-devel<=2021.11' libboost-python=1.85.0 pandas
+FROM ghcr.io/msd-live/jupyter/datascience-notebook:${BASE_TAG} AS gcam_deploy
+RUN conda install -y 'tbb-devel<=2021.11' libboost-python=1.84.0 pandas
 RUN pip install matplotlib
+# gcamwrapper's query_library.py does `import pkg_resources`, which setuptools removed in version 82 (the 6.1.1 base ships 84)
+RUN pip install "setuptools<82"
 COPY --from=gcam_r_dev /opt/conda/lib/R/library /opt/conda/lib/R/library
-COPY --from=gcam_py_dev /opt/conda/lib/python3.11/site-packages/gcam*.so /opt/conda/lib/python3.11/site-packages/
-COPY --from=gcam_py_dev /opt/conda/lib/python3.11/site-packages/gcamwrapper /opt/conda/lib/python3.11/site-packages/gcamwrapper
-COPY --from=gcam_py_dev /opt/conda/lib/python3.11/site-packages/gcamwrapper-0.1.0.dist-info /opt/conda/lib/python3.11/site-packages/gcamwrapper-0.1.0.dist-info
+COPY --from=gcam_py_dev /opt/conda/lib/python3.13/site-packages/gcam*.so /opt/conda/lib/python3.13/site-packages/
+COPY --from=gcam_py_dev /opt/conda/lib/python3.13/site-packages/gcamwrapper /opt/conda/lib/python3.13/site-packages/gcamwrapper
+COPY --from=gcam_py_dev /opt/conda/lib/python3.13/site-packages/gcamwrapper-0.1.0.dist-info /opt/conda/lib/python3.13/site-packages/gcamwrapper-0.1.0.dist-info
 RUN apt-get -y update && apt-get install -y openjdk-11-jdk-headless openjdk-11-jre-headless
 RUN mkdir -p /data && ln -s /data $HOME/data
 COPY notebooks /home/jovyan/notebooks
